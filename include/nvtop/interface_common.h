@@ -37,6 +37,7 @@ enum plot_information {
   plot_pcie_tx_rate,
   plot_hvx_util_rate,
   plot_hmx_util_rate,
+  plot_sm_occupancy,
   plot_information_count
 };
 

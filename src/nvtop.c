@@ -442,6 +442,10 @@ int main(int argc, char **argv) {
 
   unsigned numWarningMessages = 0;
   const char **warningMessages;
+  // Before the interface options below: the per-device chart defaults consult
+  // static info to decide whether a GPU can produce SM occupancy at all.
+  gpuinfo_populate_static_infos(&monitoredGpus);
+
   get_info_messages(&monitoredGpus, &numWarningMessages, &warningMessages);
 
   nvtop_interface_option allDevicesOptions;
@@ -452,8 +456,14 @@ int main(int argc, char **argv) {
   list_for_each_entry(dev, &monitoredGpus, list) {
     // Nothing specified in the file
     if (!plot_isset_draw_info(plot_information_count, allDevicesOptions.gpu_specific_opts[dev_idx].to_draw)) {
-      allDevicesOptions.gpu_specific_opts[dev_idx].to_draw =
+      plot_info_to_draw to_draw =
           vendor_uses_npu_plots(dev->vendor) ? plot_npu_default_draw_info() : plot_default_draw_info();
+      // SM occupancy comes from NVML GPM, so default it only where the driver
+      // reports support for the counters.
+      if (dev->vendor && dev->vendor->name && strcmp(dev->vendor->name, "NVIDIA") == 0 &&
+          dev->static_info.sm_occupancy_supported)
+        to_draw = plot_add_draw_info(plot_sm_occupancy, to_draw);
+      allDevicesOptions.gpu_specific_opts[dev_idx].to_draw = to_draw;
     } else {
       allDevicesOptions.gpu_specific_opts[dev_idx].to_draw =
           plot_remove_draw_info(plot_information_count, allDevicesOptions.gpu_specific_opts[dev_idx].to_draw);
@@ -504,7 +514,6 @@ int main(int argc, char **argv) {
   allDevicesOptions.has_all_info_bar = allDevicesOptions.has_all_info_bar || show_all_info_bar;
   allDevicesOptions.dynamic_memory_units = allDevicesOptions.dynamic_memory_units || dynamic_memory_units_option;
 
-  gpuinfo_populate_static_infos(&monitoredGpus);
   // The system memory option is meaningful only for devices sharing their
   // memory with the host, so do not keep it set on dedicated devices.
   for (unsigned i = 0; i < allDevCount; ++i) {

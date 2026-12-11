@@ -9,3 +9,9 @@ cmake-build*/
 /AppDir/
 /appimagetool
 /*.AppImage
+
+# Left in the source directory by an attempted in-source cmake run, which
+# CMakeLists.txt refuses.
+/CMakeCache.txt
+/CMakeFiles/
+dist/

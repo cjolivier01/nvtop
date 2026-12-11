@@ -98,6 +98,9 @@ struct gpuinfo_static_info {
   unsigned c2c_link_count; // Number of NVLink-C2C links, 0 when unknown or none
   bool integrated_graphics;
   enum gpuinfo_auxiliary_utilization auxiliary_utilization;
+  // NVIDIA only: the driver reports this GPU exposes the GPM counters that
+  // back SM occupancy. Used to decide whether to show the metric by default.
+  bool sm_occupancy_supported;
   bool encode_decode_shared; // Applies to the encode/decode auxiliary bars only
   bool memory_shared_with_host; // True if device memory is shared with the host (e.g. UMA)
   char memory_type[8];
@@ -155,6 +158,7 @@ enum gpuinfo_dynamic_info_valid {
   gpuinfo_ecc_corrected_valid,
   gpuinfo_ecc_uncorrected_valid,
   gpuinfo_extra_clocks_valid,
+  gpuinfo_sm_occupancy_valid,
   gpuinfo_dynamic_info_count,
 };
 
@@ -211,6 +215,7 @@ struct gpuinfo_dynamic_info {
   bool multi_instance_mode;           // True if the GPU is in multi-instance mode
   unsigned int extra_clock_count;     // Number of populated entries in extra_clocks
   struct gpuinfo_extra_clock extra_clocks[MAX_EXTRA_CLOCK_DOMAINS];
+  unsigned int sm_occupancy;        // Active warps vs the theoretical maximum, in %
   unsigned char valid[(gpuinfo_dynamic_info_count + CHAR_BIT - 1) / CHAR_BIT];
 };
 
@@ -384,6 +389,11 @@ struct gpu_info {
   bool device_reads_skipped;
   // Runtime PM state reported by the backend
   enum gpu_runtime_state runtime_state;
+  // Set by the interface while this device is plotting SM occupancy. The
+  // NVIDIA backend reads it through the NVML GPM API, which arms the same
+  // hardware performance counters DCGM uses, so a device nobody is plotting
+  // is never sampled.
+  bool collect_sm_occupancy;
 };
 
 // Short 3-character label for a processing unit (e.g. "GPU", "NPU")

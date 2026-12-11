@@ -369,7 +369,7 @@ static const char device_show_system_memory[] = "ShowSystemMemory";
 static const char *device_draw_vals[plot_information_count + 1] = {
     "gpuRate",       "gpuMemRate", "encodeRate",   "decodeRate",      "temperature",
     "powerDrawRate", "fanSpeed",   "gpuClockRate", "gpuMemClockRate", "effectiveLoadRate",
-    "pcieRxRate",    "pcieTxRate", "hvxUtilRate",  "hmxUtilRate",     "none"};
+    "pcieRxRate",    "pcieTxRate", "hvxUtilRate",  "hmxUtilRate",     "smOccupancy",   "none"};
 
 static void parse_process_sort(const char *value, nvtop_interface_option *options) {
   if (strcmp(value, process_sortby_vals[process_field_count]) == 0) {

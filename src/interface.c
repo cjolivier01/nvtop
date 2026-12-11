@@ -304,9 +304,60 @@ static bool alloc_sriov_block(unsigned start_row, unsigned start_col, unsigned t
   return true;
 }
 
+// Split the utilization line into GPU | MEM | encoder-group for a given total
+// width. Factored out so the SM meter below can ask what the split would look
+// like if it took its column, instead of guessing a safe threshold.
+static void line3_split(unsigned totalcol, unsigned spacer, int *size_gpu, int *size_mem, int *size_encode,
+                        int *size_decode) {
+  int remaining_cols = (int)totalcol - 3 * (int)spacer;
+  int quot = remaining_cols / 3;
+  int rem = remaining_cols % 3;
+  *size_gpu = *size_mem = *size_encode = quot;
+  switch (rem) {
+  case 2:
+    if (*size_encode % 2 == 1)
+      *size_encode += 1;
+    else
+      *size_mem += 1;
+    /* Falls through */
+  case 1:
+    *size_gpu += 1;
+    break;
+  }
+
+  if (*size_encode % 2 == 1) {
+    *size_mem += 1;
+    *size_encode -= 1;
+  }
+
+  if (*size_encode / 2 < 14) {
+    *size_encode += 2;
+    *size_gpu -= 1;
+    *size_mem -= 1;
+  }
+
+  *size_decode = *size_encode / 2;
+  if (*size_encode % 2 == 1)
+    *size_encode += 1;
+  *size_encode /= 2;
+}
+
+// Width of the SM occupancy meter on the utilization line. "SM" + brackets
+// costs 4, so the bar spans 8 cells and the right-aligned "100%" covers four
+// of them. Same scale as the existing narrow ENC/DEC meters.
+#define SM_METER_WIDTH 12u
+// "MEM" + "[" + "]" around the text.
+#define MEM_METER_OVERHEAD 5
+// The memory meter is the one that runs out of room first. Its shortest form
+// is "999.9/999.9Gi", 13 columns, so 5 of overhead plus one cell of bar is the
+// least it can be given without format_used_total_memory() having to fall
+// back to whole gigabytes. Anything narrower and the SM column is not taken.
+#define MEM_METER_MIN_COLS (MEM_METER_OVERHEAD + 13 + 1)
+
 static void alloc_device_window(unsigned int start_row, unsigned int start_col, unsigned int totalcol,
-                                const nvtop_interface_option *options, unsigned int extra_info_rows,
-                                enum nvtop_sriov_details sriov_mode, unsigned sriov_rows, unsigned sriov_function_count,
+                                bool with_sm, const nvtop_interface_option *options, unsigned int extra_info_rows,
+                                enum nvtop_sriov_details sriov_mode, unsigned sriov_rows,
+                                unsigned sriov_function_count,
                                 struct device_window *dwin) {
 
   const unsigned int spacer = 1;
@@ -314,6 +365,31 @@ static void alloc_device_window(unsigned int start_row, unsigned int start_col, 
   // Not every info slot gets a window, so the unused ones have to read as
   // absent rather than as leftovers of the previous layout
   memset(dwin->extra_info, 0, sizeof(dwin->extra_info));
+  // Reserve the SM column at the right end first, so that every GPU/MEM and
+  // encoder/decoder width below -- including the auto-hide variants -- is
+  // computed against the remaining space and needs no further adjustment.
+  //
+  // On a terminal narrower than one device row, the layout hands out more
+  // columns than exist and lets ncurses clip the overflow; the SM column
+  // would land in that clipped region, so it is dropped instead and the
+  // existing meters keep the behaviour they have today.
+  int screen_rows, screen_cols;
+  getmaxyx(stdscr, screen_rows, screen_cols);
+  (void)screen_rows;
+  bool row_is_visible = screen_cols > 0 && start_col + totalcol <= (unsigned int)screen_cols;
+
+  dwin->sm_util = NULL;
+  if (with_sm && row_is_visible && totalcol > SM_METER_WIDTH + spacer) {
+    int would_be_gpu, would_be_mem, would_be_encode, would_be_decode;
+    line3_split(totalcol - SM_METER_WIDTH - spacer, spacer, &would_be_gpu, &would_be_mem, &would_be_encode,
+                &would_be_decode);
+    if (would_be_mem >= MEM_METER_MIN_COLS) {
+      totalcol -= SM_METER_WIDTH + spacer;
+      dwin->sm_util = newwin(1, SM_METER_WIDTH, start_row + 2, start_col + totalcol + spacer);
+      if (dwin->sm_util == NULL)
+        goto alloc_error;
+    }
+  }
 
   // Line 1 = Name | PCIe info
 
@@ -368,39 +444,8 @@ static void alloc_device_window(unsigned int start_row, unsigned int start_col, 
 
   // Line 3 = GPU used | MEM used | Auxiliary utilization bars
 
-  int remaining_cols = totalcol - 3 * spacer;
   int size_gpu, size_mem, size_encode, size_decode;
-  int quot, rem;
-  quot = remaining_cols / 3;
-  rem = remaining_cols % 3;
-  size_gpu = size_mem = size_encode = quot;
-  switch (rem) {
-  case 2:
-    if (size_encode % 2 == 1)
-      size_encode += 1;
-    else
-      size_mem += 1;
-    /* Falls through */
-  case 1:
-    size_gpu += 1;
-    break;
-  }
-
-  if (size_encode % 2 == 1) {
-    size_mem += 1;
-    size_encode -= 1;
-  }
-
-  if (size_encode / 2 < 14) {
-    size_encode += 2;
-    size_gpu -= 1;
-    size_mem -= 1;
-  }
-
-  size_decode = size_encode / 2;
-  if (size_encode % 2 == 1)
-    size_encode += 1;
-  size_encode /= 2;
+  line3_split(totalcol, spacer, &size_gpu, &size_mem, &size_encode, &size_decode);
 
   dwin->gpu_util_enc_dec = newwin(1, size_gpu, start_row + 2, start_col);
   if (dwin->gpu_util_enc_dec == NULL)
@@ -483,6 +528,7 @@ static void free_device_windows(struct device_window *dwin) {
                         &dwin->encode_util,
                         &dwin->decode_util,
                         &dwin->encdec_util,
+                        &dwin->sm_util,
                         &dwin->gpu_clock_info,
                         &dwin->mem_clock_info,
                         &dwin->power_info,
@@ -814,7 +860,8 @@ static void initialize_all_windows(struct nvtop_interface *dwin) {
 
   if (!dwin->options.hide_device_headers)
     for (unsigned int i = 0; i < devices_count; ++i) {
-      alloc_device_window(device_positions[i].posY, device_positions[i].posX, device_positions[i].sizeX, &dwin->options,
+      bool with_sm = plot_isset_draw_info(plot_sm_occupancy, dwin->options.gpu_specific_opts[i].to_draw);
+      alloc_device_window(device_positions[i].posY, device_positions[i].posX, device_positions[i].sizeX, with_sm, &dwin->options,
                           dwin->extra_info_rows, dwin->sriov_details_shown, dwin->sriov_rows,
                           dwin->options.gpu_specific_opts[i].linkedGpu->sriov_function_count, &dwin->devices_win[i]);
     }
@@ -1589,6 +1636,13 @@ static void draw_devices(struct list_head *devices, struct nvtop_interface *inte
     } else {
       snprintf(buff, 1024, "N/A");
       nvtop_meter_draw(mem_util_win, memory_label, 0, false, 0, buff, legacy_meters, meter_glyphs, meter_levels);
+    }
+
+    if (dev->sm_util) {
+      bool valid = GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, sm_occupancy);
+      unsigned occupancy = valid ? device->dynamic_info.sm_occupancy : 0;
+      snprintf(buff, sizeof(buff), valid ? "%u%%" : "N/A", occupancy);
+      nvtop_meter_draw(dev->sm_util, "SM", occupancy, false, 0, buff, legacy_meters, meter_glyphs, meter_levels);
     }
 
     // FAN
@@ -3091,6 +3145,11 @@ void save_current_data_to_ring(struct list_head *devices, struct nvtop_interface
             data_val = device->dynamic_info.hmx_util_rate;
           }
           break;
+        case plot_sm_occupancy:
+          if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, sm_occupancy)) {
+            data_val = device->dynamic_info.sm_occupancy;
+          }
+          break;
         case plot_information_count:
           break;
         }
@@ -3195,6 +3254,9 @@ static unsigned populate_plot_data_from_ring_buffer(struct list_head *devices, c
         case plot_pcie_tx_rate:
           snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u PCIe TX%%", unit, dev_id);
           break;
+        case plot_sm_occupancy:
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u SM occ%%", dev_id);
+          break;
         case plot_information_count:
           break;
         }
@@ -3245,6 +3307,18 @@ static void draw_plots(struct list_head *devices, struct nvtop_interface *interf
 void draw_gpu_info_ncurses(unsigned devices_count, struct list_head *devices, struct nvtop_interface *interface) {
 
   update_extra_info_rows(devices, interface);
+
+  // Sample the NVML GPM counters only on the devices whose own chart shows SM
+  // occupancy, so neither an idle nvtop nor a GPU nobody is plotting arms
+  // them. Picked up by the next refresh, which is soon enough: the series
+  // needs two samples to produce its first point anyway.
+  for (unsigned i = 0; i < interface->total_dev_count; ++i) {
+    struct gpu_info *gpu = interface->options.gpu_specific_opts[i].linkedGpu;
+    if (gpu)
+      gpu->collect_sm_occupancy =
+          plot_isset_draw_info(plot_sm_occupancy, interface->options.gpu_specific_opts[i].to_draw);
+  }
+
   draw_devices(devices, interface);
   if (!interface->setup_win.visible) {
     draw_plots(devices, interface);

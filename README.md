@@ -409,6 +409,39 @@ cache, engines) and secondary clocks. These clocks require the NvAPI library
 (`libnvidia-api.so.1`) installed by recent drivers; without it the rest of the
 interface is unaffected.
 
+**SM occupancy** is the share of the theoretical maximum number of warps that
+was resident on the SMs — the same figure DCGM reports as
+`DCGM_FI_PROF_SM_OCCUPANCY`. It answers something the GPU utilization rate
+cannot: that one only says a kernel was resident, not how much of the machine
+it filled, so a workload can sit at 100% GPU with 13% occupancy.
+
+It appears as an `SM[...]` meter on the utilization line next to GPU and MEM,
+and as a chart series. Both are **on by default** for NVIDIA GPUs where the
+driver reports the counters exist, and both are turned off together from the
+*Chart* section of the setup window (F2), per GPU. nvtop samples the counters
+only on GPUs that have the metric enabled, so switching it off stops the
+sampling too — as does `-p`, which disables the charts and the meter with
+them.
+
+The number comes from the NVML GPM API, added in the R520 driver series.
+Support is queried per GPU at startup via `nvmlGpmQueryDeviceSupport`, so a
+GPU without the counters is simply not offered the metric rather than being
+given a meter reading `N/A` and a chart line pinned at zero. If you enable it
+by hand on such a GPU, that is what you get.
+
+The meter needs enough room on the device row to sit beside GPU, MEM and the
+encoder/decoder meters without squeezing the memory meter below its own text,
+and is dropped when there is not. Note that row is sized from the longest GPU
+name, not from your terminal, so widening the terminal will not bring the
+meter back on a machine where it is absent.
+
+Charts are a separate budget: nvtop fits as many as the terminal has room for
+and merges or drops the rest, so on a small terminal with several GPUs a chart
+can disappear — an integrated GPU's goes first. Fewer metrics per GPU means
+more charts fit, which is one reason to switch SM occupancy off if you are
+short of space.
+
+
 ### Adreno
 
 Qualcomm Adreno GPUs are supported through the `msm` driver. Process monitoring
@@ -676,6 +709,163 @@ Ensure the chosen prefix's `bin` directory is in your `PATH`.
 Select a build type with `-DCMAKE_BUILD_TYPE=`: `Release` (no debug info),
 `RelWithDebInfo` (with debug info), or `Debug` (warnings and sanitizers, for
 development).
+
+### Top level Makefile
+
+The repository root ships a `Makefile` that wraps the CMake invocations above,
+so each build type lands in its own directory under `build/` and the trees do
+not reconfigure each other away:
+
+```bash
+make              # List every target with a short description
+make perf         # Release build in build/release
+make debug        # Debug build (extra warning flags) in build/debug
+make asan         # Debug build with the address/undefined sanitizers
+make test         # Configure with BUILD_TESTING=ON and run ctest
+make run          # Build Release and run it
+make perf && sudo make install  # Install (DESTDIR is honored)
+make distclean    # Remove build/ and dist/ entirely
+```
+
+`uninstall` removes exactly the files recorded in the build tree's install
+manifest, then deletes any directory the install left empty, walking up to but
+never including the prefix. It therefore needs the build tree the install came
+from; without that manifest it refuses rather than guess.
+
+`install` deliberately does not build: compiling under `sudo` would leave the
+build tree owned by root and break the next unprivileged `make perf`. The
+install prefix therefore belongs to the configure step — use
+`make perf PREFIX=/opt/nvtop && sudo make install`. Passing a `PREFIX` to
+`install` that disagrees with the one the tree was built for is refused rather
+than silently installing somewhere else.
+
+`make -j N <target>` is forwarded to CMake as `--parallel N`; extra configure
+flags go through `CMAKE_ARGS`, for example
+`make perf CMAKE_ARGS="-DNVIDIA_SUPPORT=ON -DAMDGPU_SUPPORT=OFF"`.
+
+### Building a Debian package
+
+`make deb` builds two packages into `dist/` (needs `dpkg-dev`):
+
+* `nvtop_<version>_<arch>.deb` — the same shape as the package in the Ubuntu
+  archive: same package name, section, priority and description, a stripped
+  binary with a compressed man page, and a `postinst` that applies
+  `setcap cap_perfmon=ep`. The library dependencies are derived with
+  `dpkg-shlibdeps` from the binary that was actually built, so they match the
+  feature flags you compiled with.
+* `nvtop-pin_<version>_all.deb` — installs
+  `/etc/apt/preferences.d/99-nvtop-local.pref`, which gives every *repository*
+  version of `nvtop` a negative priority. With it installed, `apt upgrade` and
+  `apt full-upgrade` leave your locally built nvtop alone instead of replacing
+  it with the distribution's. The flip side is that `apt install nvtop` then
+  has nothing to install either. The pin file is a conffile, so
+  `apt-get purge nvtop-pin` drops the pin — plain `remove` leaves it behind.
+
+```bash
+make deb                              # both packages
+make deb-only                         # just nvtop
+make deb-pin                          # just the apt pin (no compilation)
+make deb PACKAGE_VERSION=3.3.2-2      # override the version
+```
+
+The script prints the exact `dpkg -i` line to install what it just built;
+`dist/` is not cleared between runs, so a glob can match several versions.
+
+`packaging/make_deb.sh` can also be run directly; `--help` lists its options,
+and anything after `--` is passed to the CMake configure step. Setting
+`SOURCE_DATE_EPOCH` makes repeated builds of the same tree byte-identical.
+
+The package has to link against the distribution's libraries, so the build
+needs the distribution's `-dev` packages — on Debian and Ubuntu at least
+`libncurses-dev`, plus `libdrm-dev libsystemd-dev libudev-dev` for AMD and
+Intel support. It is not enough for an active conda environment or virtualenv
+to supply them: CMake searches the prefix the running `cmake` was installed
+into, so conda's `cmake` finds conda's ncurses with no environment variable
+involved, and the binary then needs libraries no Debian package owns —
+`dpkg-shlibdeps` cannot name a dependency for them, and conda's ncurses wants
+a `libtinfow.so.6` that Debian and Ubuntu do not ship at all. `make deb`
+therefore hides those prefixes from the configure step and checks the binary
+before packaging it, failing with the missing `-dev` package rather than
+writing a `.deb` that cannot be installed. Pass
+`-DCMAKE_IGNORE_PREFIX_PATH=` after `--` to build against such a prefix on
+purpose.
+
+The local package is versioned `3.3.2-1`, which outranks what the archive
+ships today — but `-1` is the lowest plausible Debian revision, so any future
+`3.3.2-2` or `3.3.2-1ubuntu1` would win. That is what `nvtop-pin` is for.
+`nvtop-pin` deliberately writes to `/etc/apt/preferences.d`, which lintian
+flags as `package-installs-apt-preferences`; it is meant for local use, not
+for upload to an archive.
+
+### Building against another Ubuntu release
+
+`make deb` produces a package for the machine that ran it: `dpkg-shlibdeps`
+reads the dependency versions off the binary it was handed. Built here on
+26.04 the package declares `libc6 (>= 2.38)`, which installs on 24.04 but is
+*uninstallable* on 22.04, whose glibc is 2.35. `make deb-docker` builds inside
+a container of the target release instead, so the ABI baseline matches the
+machine the package is for — the same source in a 22.04 container declares
+`libc6 (>= 2.34)` and installs there.
+
+```bash
+make deb-docker                   # the TARGET_UBUNTU default, 24.04
+make deb-ubuntu22                 # or -ubuntu24, -ubuntu26
+make deb-docker TARGET_UBUNTU=26.04
+```
+
+Packages land in `dist/ubuntu<release>/`. Needs Docker. The container is fed
+`git archive HEAD`, never the working tree, so the package corresponds to a
+commit — the build refuses to run with tracked modifications.
+
+### Deploying to other machines
+
+`make deploy NODES=...` detects each node over SSH, builds one package per
+distinct Ubuntu release in the set, uploads it, and installs it with apt so
+the dependencies resolve:
+
+```bash
+make deploy   NODES=workstation,lab-01,lab-02
+make undeploy NODES=workstation,lab-01,lab-02
+```
+
+Nodes need non-interactive SSH and passwordless `sudo`, and must be Ubuntu
+22.04, 24.04 or 26.04 (or a derivative, matched on `UBUNTU_CODENAME`) on the
+same architecture as the build host — the containers build natively, so
+cross-architecture nodes are reported as unsupported rather than attempted. A
+node that is unreachable or unsupported fails on its own; the others still
+deploy, and the run ends with a per-node summary table.
+
+`nvtop-pin` is installed in the same apt transaction as `nvtop`, so the
+deployed build is not replaced by the distribution's on the next upgrade. Set
+`DEPLOY_PIN=0` to skip it.
+
+**`undeploy` purges any `nvtop`, not just one this tool installed.** It does
+not check where the installed package came from, so running it on a node that
+had the distribution's `nvtop` leaves that node with no `nvtop` at all —
+deploy followed by undeploy is not a round trip. It purges rather than removes
+so that the pin file in `/etc/apt/preferences.d` goes away with it.
+
+Deployed packages are versioned `<project>-1+git<epoch>.<hash>`, so
+redeploying a later commit registers as an upgrade and the summary tells you
+which build each node is running. That suffix outranks `3.3.2-1`, and the
+`-1ubuntu1` / `-1build1` forms, but **not** a `3.3.2-2`: if the archive ever
+ships a higher Debian revision of the same upstream version it wins, which is
+what `nvtop-pin` is there to prevent.
+
+Other knobs:
+
+| Variable | Effect |
+| --- | --- |
+| `PACKAGE_VERSION` | Override the derived version |
+| `DEPLOY_OUTPUT_DIR` | Package output root (default: `dist`) |
+| `DEPLOY_PIN=0` | Do not install `nvtop-pin` |
+| `DEB_MAINTAINER` | Maintainer in the package; defaults to your git identity, which ends up in the control file and changelog on every node |
+| `NVTOP_DEPLOY_SSH_OPTS` | Extra ssh/scp options, e.g. `-J bastion` or `-i ~/.ssh/lab`. Use `-o Port=N` rather than `-p`, which means different things to ssh and scp. These are appended after the built-in options, and ssh takes the first value per keyword, so they cannot override `BatchMode` or `ConnectTimeout` |
+| `NVTOP_DEPLOY_SSH_CONNECT_TIMEOUT` | SSH connect timeout in seconds (default: 10) |
+
+Deploy builds from `git archive HEAD` and refuses to run with tracked
+modifications, so commit or stash first.
+
 
 ## Troubleshooting
 

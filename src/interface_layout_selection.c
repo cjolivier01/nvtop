@@ -4,6 +4,7 @@
 
 #include <assert.h>
 #include <float.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -792,6 +793,11 @@ static unsigned size_differences_between_stacks(unsigned plot_count, unsigned st
   return sum;
 }
 
+// map_device_to_plot entry for a device whose chart had to be dropped to make
+// the rest fit. No plot index can equal it, so the device is simply skipped
+// by info_in_plot() and by alloc_plot_window().
+#define UNPLOTTED_DEVICE UINT_MAX
+
 static void preliminary_plot_positioning(unsigned rows_for_plots, unsigned plot_total_cols, unsigned devices_count,
                                          const nvtop_interface_gpu_opts gpuOpts[devices_count],
                                          unsigned map_device_to_plot[devices_count],
@@ -855,8 +861,56 @@ static void preliminary_plot_positioning(unsigned rows_for_plots, unsigned plot_
                 map_device_to_plot[devId] = map_device_to_plot[to_merge[0]];
             }
             search_a_window_configuration = true;
-          } else { // No merge left
-            num_plot_stacks = 0;
+          } else {
+            // No merge left: every remaining pair would exceed
+            // MAX_LINES_PER_PLOT. Rather than abandon the chart area
+            // entirely, give up one whole plot and try again, so the GPUs
+            // that do fit keep their charts. Reachable whenever the per-GPU
+            // metric count is high enough that no two charts can be combined
+            // -- three metrics on three GPUs already does it. Note the unit
+            // is a plot, not a device: after earlier merges one plot can
+            // carry several GPUs, and the loop can return here more than
+            // once, so more than one chart may go.
+            //
+            // An integrated GPU's chart goes first. On an iGPU + discrete
+            // machine the discrete card is the one being watched, and it is
+            // usually the higher index, so dropping the last plot outright
+            // would take exactly the wrong one.
+            unsigned last_plotted = devices_count;
+            unsigned last_integrated = devices_count;
+            unsigned plots_left = 0;
+            for (unsigned idx = 0; idx < devices_count; ++idx) {
+              if (!num_info_per_plot[idx])
+                continue;
+              last_plotted = idx;
+              plots_left++;
+              bool any_device = false;
+              bool all_integrated = true;
+              for (unsigned devId = 0; devId < devices_count; ++devId) {
+                if (map_device_to_plot[devId] != idx)
+                  continue;
+                any_device = true;
+                const struct gpu_info *gpu = gpuOpts[devId].linkedGpu;
+                if (!gpu || !gpu->static_info.integrated_graphics) {
+                  all_integrated = false;
+                  break;
+                }
+              }
+              if (any_device && all_integrated)
+                last_integrated = idx;
+            }
+            unsigned plot_to_drop = last_integrated < devices_count ? last_integrated : last_plotted;
+            if (plots_left > 1) {
+              num_info_per_plot[plot_to_drop] = 0;
+              for (unsigned devId = 0; devId < devices_count; ++devId) {
+                if (map_device_to_plot[devId] == plot_to_drop)
+                  map_device_to_plot[devId] = UNPLOTTED_DEVICE;
+              }
+              search_a_window_configuration = true;
+            } else {
+              // A single chart that still does not fit: nothing to show.
+              num_plot_stacks = 0;
+            }
           }
           break;
         }
