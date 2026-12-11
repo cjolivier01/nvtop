@@ -481,6 +481,21 @@ The script prints the exact `dpkg -i` line to install what it just built;
 and anything after `--` is passed to the CMake configure step. Setting
 `SOURCE_DATE_EPOCH` makes repeated builds of the same tree byte-identical.
 
+The package has to link against the distribution's libraries, so the build
+needs the distribution's `-dev` packages — on Debian and Ubuntu at least
+`libncurses-dev`, plus `libdrm-dev libsystemd-dev libudev-dev` for AMD and
+Intel support. It is not enough for an active conda environment or virtualenv
+to supply them: CMake searches the prefix the running `cmake` was installed
+into, so conda's `cmake` finds conda's ncurses with no environment variable
+involved, and the binary then needs libraries no Debian package owns —
+`dpkg-shlibdeps` cannot name a dependency for them, and conda's ncurses wants
+a `libtinfow.so.6` that Debian and Ubuntu do not ship at all. `make deb`
+therefore hides those prefixes from the configure step and checks the binary
+before packaging it, failing with the missing `-dev` package rather than
+writing a `.deb` that cannot be installed. Pass
+`-DCMAKE_IGNORE_PREFIX_PATH=` after `--` to build against such a prefix on
+purpose.
+
 The local package is versioned `3.3.2-1`, which outranks what the archive
 ships today — but `-1` is the lowest plausible Debian revision, so any future
 `3.3.2-2` or `3.3.2-1ubuntu1` would win. That is what `nvtop-pin` is for.

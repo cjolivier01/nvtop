@@ -102,6 +102,109 @@ done
 
 ARCH="$(dpkg-architecture -qDEB_HOST_ARCH)"
 
+# The package must link against the distribution's libraries and nothing else.
+# A conda environment or a virtualenv on PATH ships its own ncurses, and CMake
+# also searches the prefix the running cmake was installed into -- conda's
+# cmake therefore steers find_package() into the conda env all by itself, with
+# no environment variable involved. The binary that comes out NEEDs libraries
+# no Debian package owns, so dpkg-shlibdeps refuses to derive a dependency on
+# them, and it would not run on the target machine either (conda's ncurses
+# wants libtinfow.so.6, which Debian and Ubuntu do not ship at all).
+FOREIGN_PREFIXES=()
+add_foreign_prefix() {
+	local real seen
+	[ -n "$1" ] || return 0
+	real="$(cd -- "$1" 2>/dev/null && pwd -P)" || return 0
+	# Hiding these would hide the distribution itself.
+	case "${real}" in
+	/ | /usr | /usr/local) return 0 ;;
+	esac
+	for seen in ${FOREIGN_PREFIXES[@]+"${FOREIGN_PREFIXES[@]}"}; do
+		[ "${seen}" != "${real}" ] || return 0
+	done
+	FOREIGN_PREFIXES+=("${real}")
+}
+
+add_foreign_prefix "${CONDA_PREFIX:-}"
+add_foreign_prefix "${CONDA_PREFIX_1:-}"
+add_foreign_prefix "${VIRTUAL_ENV:-}"
+cmake_bin="$(command -v cmake 2>/dev/null || true)"
+if [ -n "${cmake_bin}" ]; then
+	add_foreign_prefix "$(dirname -- "$(dirname -- "$(readlink -f -- "${cmake_bin}")")")"
+fi
+unset cmake_bin
+
+# An explicit -DCMAKE_IGNORE_PREFIX_PATH after `--` means the caller is
+# steering the search themselves -- the escape hatch for a host where this
+# heuristic guesses wrong. Leave the list alone then, including the cache
+# comparison below, which would otherwise discard the tree on every run.
+MANAGE_IGNORE_LIST=1
+for arg in ${CMAKE_ARGS[@]+"${CMAKE_ARGS[@]}"}; do
+	case "${arg}" in
+	-DCMAKE_IGNORE_PREFIX_PATH=* | -DCMAKE_IGNORE_PREFIX_PATH:*) MANAGE_IGNORE_LIST=0 ;;
+	esac
+done
+unset arg
+
+# -DCMAKE_IGNORE_PREFIX_PATH covers CMake 3.23 and newer; CMAKE_IGNORE_PATH
+# names the same directories outright, for the find_library() and find_path()
+# calls inside FindCurses on older releases.
+ISOLATE_ARGS=()
+IGNORED_PREFIX_LIST=""
+if [ "${MANAGE_IGNORE_LIST}" -eq 1 ] && [ "${#FOREIGN_PREFIXES[@]}" -gt 0 ]; then
+	ignored_path_list=""
+	for prefix in "${FOREIGN_PREFIXES[@]}"; do
+		IGNORED_PREFIX_LIST="${IGNORED_PREFIX_LIST:+${IGNORED_PREFIX_LIST};}${prefix}"
+		ignored_path_list="${ignored_path_list:+${ignored_path_list};}${prefix}/lib;${prefix}/lib64;${prefix}/include"
+	done
+	ISOLATE_ARGS+=(
+		"-DCMAKE_IGNORE_PREFIX_PATH=${IGNORED_PREFIX_LIST}"
+		"-DCMAKE_IGNORE_PATH=${ignored_path_list}"
+	)
+	unset ignored_path_list prefix
+fi
+
+# CMAKE_INSTALL_RPATH_USE_LINK_PATH is on in CMakeLists.txt, which bakes every
+# non-system link directory into the installed binary. That is useful for a
+# developer build and wrong for a package: Debian Policy wants no RUNPATH on a
+# binary in /usr/bin, and one pointing at a home directory is a hijack vector.
+ISOLATE_ARGS+=(-DCMAKE_SKIP_INSTALL_RPATH=ON)
+
+# Variables that steer the compiler, the linker and pkg-config at the library
+# the package will depend on. Set by `conda activate` among others.
+run_isolated() {
+	env -u CMAKE_PREFIX_PATH -u CMAKE_INCLUDE_PATH -u CMAKE_LIBRARY_PATH \
+		-u CMAKE_FRAMEWORK_PATH -u PKG_CONFIG_PATH -u LD_LIBRARY_PATH \
+		-u LIBRARY_PATH -u CPATH -u C_INCLUDE_PATH -u CPLUS_INCLUDE_PATH \
+		"$@"
+}
+
+# dpkg-shlibdeps reports a library no package owns, but only at the very end
+# of the build and without saying where it came from. Catching it here names
+# the offender and says what to do about it.
+# $1 = path to the built binary
+verify_distribution_linkage() {
+	local bin="$1" foreign
+	command -v ldd >/dev/null 2>&1 || return 0
+	foreign="$( { ldd "${bin}" 2>/dev/null || true; } | awk '
+		/not found/           { printf "  %s => not found\n", $1; next }
+		$3 ~ /^\// && $3 !~ /^\/(usr\/)?lib/ { printf "  %s => %s\n", $1, $3 }')"
+	[ -n "${foreign}" ] || return 0
+	cat >&2 <<EOF
+ERROR: the binary links against libraries that are not part of the distribution:
+${foreign}
+No Debian package owns these, so the package would declare no dependency on
+them and would not run anywhere else. They most likely come from a development
+environment that is active in this shell.
+
+Fix it by installing the distribution's development packages:
+  sudo apt install libncurses-dev libdrm-dev libsystemd-dev libudev-dev pkg-config
+or build against a clean Ubuntu baseline in a container:
+  make deb-ubuntu24
+EOF
+	exit 1
+}
+
 # Version: "3.3.2" from `project(nvtop VERSION 3.3.2`, unless overridden.
 if [ -z "${PACKAGE_VERSION}" ]; then
 	PACKAGE_VERSION="$(sed -n 's/^[[:space:]]*project(nvtop[[:space:]]\+VERSION[[:space:]]\+\([0-9][^[:space:])]*\).*/\1/p' \
@@ -208,15 +311,33 @@ build_nvtop_deb() {
 	echo "==> Building nvtop ${FULL_VERSION} (${ARCH})"
 	command -v dpkg-shlibdeps >/dev/null 2>&1 || die "dpkg-shlibdeps not found; install dpkg-dev"
 
-	cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}/cmake" \
+	[ -z "${IGNORED_PREFIX_LIST}" ] ||
+		echo "    ignoring non-distribution prefixes: ${IGNORED_PREFIX_LIST}"
+
+	# CMake caches the paths find_package() resolved to, and will not look
+	# again just because the ignore list changed; it does record that list in
+	# the cache, though. So a cache configured with a different list -- which
+	# includes every cache written before this isolation existed, holding no
+	# list at all -- is thrown away, and a matching one is reused so that the
+	# build stays incremental.
+	local cache="${BUILD_DIR}/cmake/CMakeCache.txt"
+	if [ "${MANAGE_IGNORE_LIST}" -eq 1 ] && [ -f "${cache}" ] &&
+		[ "$(sed -n 's/^CMAKE_IGNORE_PREFIX_PATH:[^=]*=//p' "${cache}")" != "${IGNORED_PREFIX_LIST}" ]; then
+		echo "    discarding a CMake cache configured without them"
+		rm -rf "${BUILD_DIR}/cmake"
+	fi
+
+	run_isolated cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}/cmake" \
 		-DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_INSTALL_PREFIX=/usr \
+		"${ISOLATE_ARGS[@]}" \
 		${CMAKE_ARGS[@]+"${CMAKE_ARGS[@]}"}
-	cmake --build "${BUILD_DIR}/cmake" --parallel "${JOBS}"
+	run_isolated cmake --build "${BUILD_DIR}/cmake" --parallel "${JOBS}"
 
 	rm -rf "${stage}"
-	DESTDIR="${stage}" cmake --install "${BUILD_DIR}/cmake"
+	DESTDIR="${stage}" run_isolated cmake --install "${BUILD_DIR}/cmake"
 	[ -f "${stage}/usr/bin/nvtop" ] || die "cmake --install did not produce usr/bin/nvtop"
+	verify_distribution_linkage "${stage}/usr/bin/nvtop"
 
 	# Archive packages ship a stripped binary; the extra sections are the ones
 	# dh_strip removes too.
